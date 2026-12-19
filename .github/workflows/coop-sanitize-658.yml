@@ -1,0 +1,53 @@
+# Fork only, never part of a pull request: runs tests/coop_transport_check.c under AddressSanitizer (with
+# UndefinedBehaviorSanitizer) and ThreadSanitizer on Linux, several times each, to look for the Windows crash of #658.
+# The job fails on a sanitizer report or a crash; a check's own FAIL line under the slow sanitizer builds is printed
+# and not counted.
+name: coop transport sanitizers (fork)
+on:
+  push:
+    branches: [coop/sanitize-658]
+  workflow_dispatch:
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        san: [address, thread]
+        opt: [-O0, -O2]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          F="${{ matrix.opt }} -g -fno-omit-frame-pointer -fsanitize=${{ matrix.san }}"
+          if [ "${{ matrix.san }}" = address ]; then F="$F -fsanitize=undefined"; fi
+          echo "F=$F" >> "$GITHUB_ENV"
+          I="-Ideps/mbedtls -Ideps/mbedtls/pristine/include"
+          mkdir -p sdl/SDL3 o
+          printf '#include <stdbool.h>\nbool SDL_SetClipboardText(const char *text);\n' > sdl/SDL3/SDL_clipboard.h
+          ls deps/mbedtls/pristine/library/*.c | xargs -P "$(nproc)" -I{} sh -c \
+            'clang '"$F"' -w -std=gnu11 '"$I"' -c {} -o o/$(basename {} .c).o'
+          R=runtime
+          clang $F -std=gnu11 -Wall -Wno-unused-function -I$R -Isdl $I tests/coop_transport_check.c \
+            $R/coop_transport.c $R/coop_hub.c $R/coop_wire.c $R/coop_link.c $R/platform/udp.c $R/platform/linux.c \
+            $R/platform/common.c o/*.o -o check -lpthread -ldl -lm
+      - name: Run
+        env:
+          ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1
+          TSAN_OPTIONS: second_deadlock_stack=1:history_size=7
+        run: |
+          if [ "${{ matrix.san }}" = address ]; then seeds="1 2 3 4 5 6 7 8"; else seeds="1 2 3"; fi
+          bad=0
+          for seed in $seeds; do
+            for backend in loopback dtls; do
+              timeout 1500 ./check $backend $seed > out.txt 2>&1; rc=$?
+              echo "== $backend seed $seed: rc $rc, $(tail -n 1 out.txt)"
+              grep -n "FAIL\|CRASH" out.txt | head -20
+              if grep -q "Sanitizer\|runtime error:\|CRASH in" out.txt || [ $rc -gt 1 ]; then
+                bad=1; echo "---- report"; grep -v "^a full budget\|^bad networks" out.txt | head -400
+              fi
+            done
+          done
+          exit $bad
